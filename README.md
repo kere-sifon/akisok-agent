@@ -27,7 +27,7 @@ cp .env.example .env
 
 ## Homelab Kubernetes
 
-Production admin + CronJob live on **homelab-k8s** (same Nexus / Cilium / homelab-k8s runner pattern as finance-agent). See `deploy/k8s/README.md`. LAN: http://192.168.2.245:8001 — public https://akisok-admin.keresifon.com behind Cloudflare Access.
+Production admin + CronJob live on **homelab-k8s** (same Nexus / Cilium / homelab-k8s runner pattern as finance-agent). Argo CD deploys them from homelab-gitops `apps/akisok`; a push to `main` builds the image and commits its tag there. See [docs/deploy.md](docs/deploy.md). LAN: http://192.168.2.245:8001 — public https://akisok-admin.keresifon.com behind Cloudflare Access.
 
 ## Scheduled discovery (this Mac)
 

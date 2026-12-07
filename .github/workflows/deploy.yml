@@ -1,6 +1,12 @@
 name: Deploy
 
+# Build, push to the homelab Nexus registry, then commit the tag to homelab-gitops.
+# Argo CD rolls out akisok-admin and the akisok-pipeline CronJob. This workflow has no cluster credentials.
+# Setup, secrets and rollback: docs/deploy.md.
+# censcan runs first on every PR and push. Build, image scan and promote run on a push to main
+# (or a manual run) and only if censcan passed.
 on:
+  pull_request:
   push:
     branches: [main]
     paths-ignore:
@@ -9,75 +15,156 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing image tag to roll out (skips build). Blank = build current commit."
+        description: "Existing image tag to promote (skips build). Blank = build the current commit."
         required: false
         default: ""
 
 concurrency:
-  group: deploy-homelab-akisok-agent
-  cancel-in-progress: false
+  # PRs: newest run wins. main: one promote at a time, never cancelled midway.
+  group: ${{ github.event_name == 'pull_request' && format('scan-{0}', github.ref) || 'deploy-homelab-akisok-agent' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+  id-token: write   # censcan's upload to ci-triage (OIDC)
 
 jobs:
-  deploy:
+  censcan:
+    uses: kere-sifon/censcan/.github/workflows/scan.yml@main
+
+  build:
+    needs: censcan
+    if: |
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.tag == '')
+    permissions:
+      contents: read
+    # Runner pod in the homelab cluster. GitHub-hosted runners can't reach Nexus.
     runs-on: homelab-k8s
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Log in to Nexus
         run: echo "${{ secrets.NEXUS_PUSH_PASSWORD }}" | docker login nexus-lan.keresifon.com -u "${{ secrets.NEXUS_PUSH_USER }}" --password-stdin
 
-      - name: Kubeconfig (github-deployer-agent, akisok namespace)
+      - name: Build and push
         run: |
-          mkdir -p "$RUNNER_TEMP/kube"
-          echo "${{ secrets.KUBE_CONFIG_B64 }}" | base64 --decode > "$RUNNER_TEMP/kube/config"
-          chmod 600 "$RUNNER_TEMP/kube/config"
-          echo "KUBECONFIG=$RUNNER_TEMP/kube/config" >> "$GITHUB_ENV"
-
-      # The runner pod image does not always ship kubectl; deploy.sh needs it.
-      - name: Ensure kubectl on PATH
-        run: |
-          set -euo pipefail
-          if command -v kubectl >/dev/null 2>&1; then
-            KUBECTL="$(command -v kubectl)"
-          else
-            KUBECTL=""
-            for candidate in /usr/local/bin/kubectl /usr/bin/kubectl "$HOME/bin/kubectl"; do
-              if [ -x "$candidate" ]; then
-                KUBECTL="$candidate"
-                break
-              fi
-            done
-            if [ -z "$KUBECTL" ]; then
-              mkdir -p "$HOME/bin"
-              curl -fsSL -o "$HOME/bin/kubectl" https://dl.k8s.io/release/v1.31.4/bin/linux/amd64/kubectl
-              chmod +x "$HOME/bin/kubectl"
-              KUBECTL="$HOME/bin/kubectl"
-            fi
-            echo "PATH=$(dirname "$KUBECTL"):$PATH" >> "$GITHUB_ENV"
-          fi
-          echo "Using kubectl at $KUBECTL"
-          "$KUBECTL" version --client
-
-      - name: Build, push and roll out
-        env:
-          SYNC_SECRETS: "0"
-          TAG: ${{ github.event.inputs.tag }}
-        run: |
-          chmod +x deploy/deploy.sh
-          if [ -n "$TAG" ]; then deploy/deploy.sh apply; else unset TAG; deploy/deploy.sh all; fi
-
-      - name: Show state on failure
-        if: failure()
-        run: |
-          kubectl -n akisok get pods,cronjob -o wide || true
-          kubectl -n akisok get events --sort-by=.lastTimestamp | tail -20 || true
+          docker buildx build --pull --platform linux/amd64 \
+            -t "nexus-lan.keresifon.com/docker-hosted/akisok-agent:${{ github.sha }}" --push .
 
       - name: Clean up credentials
         if: always()
+        run: docker logout nexus-lan.keresifon.com || true
+
+  image-scan:
+    needs: [censcan, build]
+    if: |
+      always() &&
+      needs.censcan.result == 'success' &&
+      (needs.build.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != ''))
+    uses: kere-sifon/censcan/.github/workflows/scan.yml@main
+    with:
+      runner: homelab-k8s
+      scans: container   # source scans already ran in censcan; this checks the pushed image only
+      image-ref: nexus-lan.keresifon.com/docker-hosted/akisok-agent:${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' && github.event.inputs.tag || github.sha }}
+    secrets:
+      CENSCAN_REGISTRY_USER: ${{ secrets.NEXUS_PUSH_USER }}
+      CENSCAN_REGISTRY_TOKEN: ${{ secrets.NEXUS_PUSH_PASSWORD }}
+
+  # Same steps as homelab-gitops bump-image.yml. A public repo cannot call a reusable
+  # workflow from a private one, so they are inlined here. Keep the two in step.
+  promote:
+    needs: image-scan
+    if: |
+      always() &&
+      needs.image-scan.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: bump-akisok
+      cancel-in-progress: false
+    steps:
+      # Write token for homelab-gitops only, minted per run from the gitops GitHub App.
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GITOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: kere-sifon
+          repositories: homelab-gitops
+          permission-contents: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: kere-sifon/homelab-gitops
+          ref: main
+          token: ${{ steps.token.outputs.token }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set the tag, commit, push (retries if another bump landed first)
+        shell: bash
+        env:
+          APP: akisok
+          IMAGE: nexus-lan.keresifon.com/docker-hosted/akisok-agent
+          TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' && github.event.inputs.tag || github.sha }}
+          SOURCE: ${{ github.repository }}@${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          rm -rf "$RUNNER_TEMP/kube"
-          docker logout nexus-lan.keresifon.com || true
+          set -euo pipefail
+          file="apps/$APP/kustomization.yaml"
+          test -f "$file" || { echo "$file not found: onboard the app in homelab-gitops first"; exit 1; }
+          git config user.name "homelab-gitops-bot"
+          git config user.email "homelab-gitops-bot@users.noreply.github.com"
+          git fetch --quiet origin main
+          git checkout -B main origin/main
+          for attempt in 1 2 3 4 5; do
+            if ! git pull --rebase origin main; then
+              git rebase --abort >/dev/null 2>&1 || true
+              git fetch --quiet origin main
+              git reset --quiet --hard origin/main
+              echo "rebase failed (attempt $attempt), retrying"
+            else
+              out=$(python3 scripts/set_image.py "$file" "$IMAGE" "$TAG")
+              echo "$out"
+              if [ "$out" = "unchanged" ]; then
+                echo "### \`$APP\` (akisok-agent) unchanged at \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              if git diff --quiet -- "$file"; then
+                echo "set_image.py reported a change but $file is unmodified"
+                exit 1
+              fi
+              git add -- "$file"
+              git commit --quiet -m "$APP: akisok-agent $TAG" -m "From $SOURCE" -m "$RUN_URL"
+              if git push origin HEAD:main; then
+                {
+                  echo "### \`$APP\` akisok-agent -> \`$TAG\`"
+                  echo ""
+                  echo "From $SOURCE"
+                  echo ""
+                  echo "$RUN_URL"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              echo "push rejected (attempt $attempt), retrying"
+              git fetch --quiet origin main
+              git reset --quiet --hard origin/main
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              sleep $((attempt * 3))
+            fi
+          done
+          echo "### \`$APP\` akisok-agent bump failed after 5 attempts" >> "$GITHUB_STEP_SUMMARY"
+          echo "gave up after 5 attempts"
+          exit 1

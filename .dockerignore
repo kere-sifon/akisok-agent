@@ -17,4 +17,4 @@ tests
 terraform
 Dockerfile
 .dockerignore
-deploy
+docs
