@@ -211,6 +211,65 @@ a {
   text-underline-offset: 0.18em;
 }
 
+.queue-form {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  padding: 0.75rem 1rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+}
+
+.bulk-select-all,
+.bulk-reason {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.bulk-reason input {
+  margin: 0;
+  min-width: 12rem;
+  text-transform: none;
+  letter-spacing: 0;
+  font-family: var(--font-body);
+  font-size: 15px;
+}
+
+.bulk-bar button {
+  margin-top: 0;
+}
+
+.col-check {
+  width: 2.2rem;
+  text-align: center;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 table.queue {
   width: 100%;
   border-collapse: separate;

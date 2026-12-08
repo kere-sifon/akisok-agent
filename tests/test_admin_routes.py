@@ -228,6 +228,63 @@ def test_edit_updates_draft_and_leaves_status() -> None:
     assert updated["edited_at"]
 
 
+def test_bulk_approve_updates_selected_and_calls_publish() -> None:
+    first = _item(title="First", status="pending", created_at=datetime(2026, 9, 11, tzinfo=timezone.utc))
+    second = _item(title="Second", status="flagged", created_at=datetime(2026, 9, 11, tzinfo=timezone.utc))
+    skipped = _item(title="Skipped", status="pending", created_at=datetime(2026, 9, 11, tzinfo=timezone.utc))
+    store = _store([first, second, skipped])
+    called: list[str] = []
+
+    def fake_publish(document: dict) -> dict:
+        called.append(document["title"])
+        return {"published": False, "reason": "content repo not configured"}
+
+    client = _client(store, publish=fake_publish)
+    response = client.post(
+        "/queue/bulk",
+        data={"action": "approve", "item_ids": [str(first["_id"]), str(second["_id"])]},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert "approved+2" in response.headers["location"]
+    assert store.get_review_item(str(first["_id"]))["status"] == "approved"
+    assert store.get_review_item(str(second["_id"]))["status"] == "approved"
+    assert store.get_review_item(str(skipped["_id"]))["status"] == "pending"
+    assert called == ["First", "Second"]
+
+
+def test_bulk_reject_updates_selected_with_reason() -> None:
+    first = _item(title="Reject A", status="pending", created_at=datetime(2026, 9, 11, tzinfo=timezone.utc))
+    second = _item(title="Reject B", status="flagged", created_at=datetime(2026, 9, 11, tzinfo=timezone.utc))
+    store = _store([first, second])
+    client = _client(store)
+
+    response = client.post(
+        "/queue/bulk",
+        data={
+            "action": "reject",
+            "reason": "Off-brief",
+            "item_ids": [str(first["_id"]), str(second["_id"])],
+        },
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert store.get_review_item(str(first["_id"]))["status"] == "rejected"
+    assert store.get_review_item(str(second["_id"]))["rejection_reason"] == "Off-brief"
+
+
+def test_bulk_with_no_selection_redirects_without_changes() -> None:
+    item = _item(title="Leave me", status="pending", created_at=datetime(2026, 9, 11, tzinfo=timezone.utc))
+    store = _store([item])
+    client = _client(store)
+    response = client.post("/queue/bulk", data={"action": "approve"}, follow_redirects=False)
+    assert response.status_code == 303
+    assert "select+items+first" in response.headers["location"]
+    assert store.get_review_item(str(item["_id"]))["status"] == "pending"
+
+
 def test_publish_item_unset_path_still_graceful(monkeypatch) -> None:
     monkeypatch.delenv("CONTENT_REPO_PATH", raising=False)
     result = publish_item({"title": "Anything"})

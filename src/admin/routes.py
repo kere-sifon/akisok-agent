@@ -108,20 +108,33 @@ def build_router(templates: Jinja2Templates) -> APIRouter:
             },
         )
 
+    @router.post("/queue/bulk")
+    def bulk_queue(
+        action: str = Form(...),
+        item_ids: list[str] = Form(default=[]),
+        reason: str = Form(""),
+        store: ReviewQueueStore = Depends(get_store),
+        publish: PublishFn = Depends(get_publish),
+    ):
+        ids = list(dict.fromkeys(item_id.strip() for item_id in item_ids if item_id.strip()))
+        if not ids:
+            return RedirectResponse("/queue?notice=select+items+first", status_code=303)
+        if action == "approve":
+            count = sum(1 for item_id in ids if _approve_item(store, publish, item_id))
+            return RedirectResponse(f"/queue?notice=approved+{count}", status_code=303)
+        if action == "reject":
+            count = sum(1 for item_id in ids if _reject_item(store, item_id, reason))
+            return RedirectResponse(f"/queue?notice=rejected+{count}", status_code=303)
+        return RedirectResponse("/queue?notice=unknown+bulk+action", status_code=303)
+
     @router.post("/items/{item_id}/approve")
     def approve_item(
         item_id: str,
         store: ReviewQueueStore = Depends(get_store),
         publish: PublishFn = Depends(get_publish),
     ):
-        item = store.get_review_item(item_id)
-        if item is None:
+        if not _approve_item(store, publish, item_id):
             raise HTTPException(status_code=404, detail="Item not found")
-        updated = store.update_review_item(
-            item_id,
-            {"status": "approved", "approved_at": datetime.now(timezone.utc)},
-        )
-        publish(updated or item)
         return RedirectResponse(f"/items/{item_id}?notice=approved", status_code=303)
 
     @router.post("/items/{item_id}/reject")
@@ -130,17 +143,8 @@ def build_router(templates: Jinja2Templates) -> APIRouter:
         reason: str = Form(""),
         store: ReviewQueueStore = Depends(get_store),
     ):
-        item = store.get_review_item(item_id)
-        if item is None:
+        if not _reject_item(store, item_id, reason):
             raise HTTPException(status_code=404, detail="Item not found")
-        store.update_review_item(
-            item_id,
-            {
-                "status": "rejected",
-                "rejected_at": datetime.now(timezone.utc),
-                "rejection_reason": reason,
-            },
-        )
         return RedirectResponse(f"/items/{item_id}?notice=rejected", status_code=303)
 
     @router.post("/items/{item_id}/edit")
@@ -159,6 +163,33 @@ def build_router(templates: Jinja2Templates) -> APIRouter:
         return RedirectResponse(f"/items/{item_id}?notice=edited", status_code=303)
 
     return router
+
+
+def _approve_item(store: ReviewQueueStore, publish: PublishFn, item_id: str) -> bool:
+    item = store.get_review_item(item_id)
+    if item is None:
+        return False
+    updated = store.update_review_item(
+        item_id,
+        {"status": "approved", "approved_at": datetime.now(timezone.utc)},
+    )
+    publish(updated or item)
+    return True
+
+
+def _reject_item(store: ReviewQueueStore, item_id: str, reason: str) -> bool:
+    item = store.get_review_item(item_id)
+    if item is None:
+        return False
+    store.update_review_item(
+        item_id,
+        {
+            "status": "rejected",
+            "rejected_at": datetime.now(timezone.utc),
+            "rejection_reason": reason,
+        },
+    )
+    return True
 
 
 def _public_item(item: dict[str, Any]) -> dict[str, Any]:
